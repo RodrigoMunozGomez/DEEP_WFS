@@ -247,6 +247,7 @@ def get_evolutive_atmosphere(
 
     atm.initializeAtmosphere(tel)
     tel + atm
+    atm.generateNewPhaseScreen(seed=seed)
 
     # Pupila del telescopio, por si quieres enmascarar
     pupil = None

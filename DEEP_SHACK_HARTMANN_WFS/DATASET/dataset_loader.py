@@ -1,86 +1,197 @@
-import os, glob
+import os
+import glob
+from typing import Optional
+
 import torch
 from torch.utils.data import Dataset, DataLoader, random_split, Subset
 
+
+def _resolve_dataset_file(root_dir: str, dataset_filename: Optional[str] = None) -> str:
+    """
+    Resuelve el archivo de dataset a cargar.
+
+    Casos soportados:
+      1) root_dir es directamente el archivo .pt/.pth
+      2) root_dir es un directorio y dataset_filename existe dentro
+      3) root_dir es un directorio y hay un único .pt/.pth de dataset
+         (ignorando mode_std.pt y archivos auxiliares)
+    """
+    if os.path.isfile(root_dir):
+        return root_dir
+
+    if not os.path.isdir(root_dir):
+        raise FileNotFoundError(f"No existe archivo/directorio: {root_dir}")
+
+    if dataset_filename is not None:
+        candidate = os.path.join(root_dir, dataset_filename)
+        if os.path.isfile(candidate):
+            return candidate
+        raise FileNotFoundError(f"No encontré {dataset_filename} en {root_dir}")
+
+    # Buscar candidatos .pt/.pth dentro del directorio
+    candidates = sorted(glob.glob(os.path.join(root_dir, "*.pt")))
+    candidates += sorted(glob.glob(os.path.join(root_dir, "*.pth")))
+
+    # Excluir archivos auxiliares obvios
+    excluded_names = {
+        "mode_std.pt",
+        "mode_std.pth",
+    }
+    candidates = [fp for fp in candidates if os.path.basename(fp) not in excluded_names]
+
+    if not candidates:
+        raise FileNotFoundError(f"No encontré archivos .pt/.pth de dataset en {root_dir}")
+
+    # Si hay uno solo, usarlo
+    if len(candidates) == 1:
+        return candidates[0]
+
+    # Si hay varios, intentar detectar el correcto por sus claves
+    valid = []
+    for fp in candidates:
+        try:
+            obj = torch.load(fp, map_location="cpu")
+            if isinstance(obj, dict) and ("phi" in obj or "X" in obj):
+                valid.append(fp)
+        except Exception:
+            pass
+
+    if len(valid) == 1:
+        return valid[0]
+
+    raise RuntimeError(
+        f"No pude determinar un único archivo de dataset en {root_dir}. "
+        f"Candidatos: {candidates}. "
+        f"Pasa dataset_filename explícitamente."
+    )
+
+
 class InMemoryAtmosphereDataset(Dataset):
     """
-    Carga TODOS los shards atm_part*.pt a RAM (CPU) una sola vez.
-    Luego __getitem__ es instantáneo.
+    Carga un único archivo de dataset a RAM (CPU) una sola vez.
 
-    Espera cada shard: dict con claves:
-      - phi:     [S,1,N,N]
-      - zernike: [S,nModes]
-      - opcional: r0, dr0
+    Espera un dict con claves del nuevo generador:
+      - phi:              [N,1,H,W]
+      - zernike:          [N,M] o None
+      - opcional: r0, pupil, phase_var, phase_var_ideal, meta
+
+    Compatibilidad adicional:
+      - también acepta "X" en vez de "phi"
     """
     def __init__(
         self,
         root_dir: str,
-        pattern: str = "atm_part*.pt",
-        dtype: torch.dtype | None = None,   # si quieres forzar dtype (opcional)
+        dataset_filename: Optional[str] = None,
+        dtype: Optional[torch.dtype] = None,
         return_extra: bool = False,
     ):
         super().__init__()
         self.root_dir = root_dir
         self.return_extra = return_extra
+        self.dataset_path = _resolve_dataset_file(root_dir, dataset_filename=dataset_filename)
 
-        files = sorted(glob.glob(os.path.join(root_dir, pattern)))
-        if not files:
-            raise FileNotFoundError(f"No encontré shards {pattern} en {root_dir}")
+        obj = torch.load(self.dataset_path, map_location="cpu")
+        if not isinstance(obj, dict):
+            raise TypeError(f"El archivo {self.dataset_path} no contiene un dict de dataset válido.")
 
-        phi_list, z_list = [], []
-        r0_list, dr0_list = [], []
-        has_r0 = has_dr0 = True
-
-        for fp in files:
-            obj = torch.load(fp, map_location="cpu")
-
-            phi = obj["phi"]         # [S,1,N,N]
-            z   = obj["zernike"]     # [S,nModes]
-
-            if dtype is not None:
-                phi = phi.to(dtype=dtype)
-                z   = z.to(dtype=dtype)
-
-            phi_list.append(phi.contiguous())
-            z_list.append(z.contiguous())
-
-            if self.return_extra:
-                if "r0" in obj:
-                    r0 = obj["r0"]
-                    if dtype is not None: r0 = r0.to(dtype=dtype)
-                    r0_list.append(r0.contiguous())
-                else:
-                    has_r0 = False
-
-                if "dr0" in obj:
-                    dr0 = obj["dr0"]
-                    if dtype is not None: dr0 = dr0.to(dtype=dtype)
-                    dr0_list.append(dr0.contiguous())
-                else:
-                    has_dr0 = False
-
-        # concatenar -> un único tensor grande en RAM
-        self.phi = torch.cat(phi_list, dim=0)   # [Ntotal,1,N,N]
-        self.z   = torch.cat(z_list, dim=0)     # [Ntotal,nModes]
-
-        if self.return_extra:
-            self.r0  = torch.cat(r0_list, dim=0)  if has_r0  else None
-            self.dr0 = torch.cat(dr0_list, dim=0) if has_dr0 else None
+        # Compatibilidad con posibles nombres de clave
+        if "phi" in obj:
+            phi = obj["phi"]
+        elif "X" in obj:
+            phi = obj["X"]
         else:
-            self.r0 = None
-            self.dr0 = None
+            raise KeyError(f"El dataset {self.dataset_path} no contiene ni 'phi' ni 'X'.")
 
-        # sanity
-        assert self.phi.shape[0] == self.z.shape[0]
+        z = obj.get("zernike", None)
+        r0 = obj.get("r0", None)
+        pupil = obj.get("pupil", None)
+        phase_var = obj.get("phase_var", None)
+        phase_var_ideal = obj.get("phase_var_ideal", None)
+        meta = obj.get("meta", None)
+
+        if not torch.is_tensor(phi):
+            phi = torch.as_tensor(phi)
+
+        if phi.ndim != 4:
+            raise ValueError(
+                f"Se esperaba phi con forma [N,1,H,W]. Recibido: {tuple(phi.shape)}"
+            )
+        if phi.shape[1] != 1:
+            raise ValueError(
+                f"Se esperaba un solo canal en phi. Recibido phi.shape={tuple(phi.shape)}"
+            )
+
+        if z is None:
+            raise ValueError(
+                f"El dataset {self.dataset_path} no contiene 'zernike'. "
+                f"Este loader espera targets de Zernike."
+            )
+        if not torch.is_tensor(z):
+            z = torch.as_tensor(z)
+
+        if z.ndim != 2:
+            raise ValueError(
+                f"Se esperaba zernike con forma [N,M]. Recibido: {tuple(z.shape)}"
+            )
+
+        if phi.shape[0] != z.shape[0]:
+            raise ValueError(
+                f"phi y zernike tienen distinto número de muestras: "
+                f"{phi.shape[0]} vs {z.shape[0]}"
+            )
+
+        if dtype is not None:
+            phi = phi.to(dtype=dtype)
+            z = z.to(dtype=dtype)
+
+            if r0 is not None:
+                r0 = torch.as_tensor(r0).to(dtype=dtype)
+            if pupil is not None:
+                pupil = torch.as_tensor(pupil).to(dtype=dtype)
+            if phase_var is not None:
+                phase_var = torch.as_tensor(phase_var).to(dtype=dtype)
+            if phase_var_ideal is not None:
+                phase_var_ideal = torch.as_tensor(phase_var_ideal).to(dtype=dtype)
+        else:
+            if r0 is not None and not torch.is_tensor(r0):
+                r0 = torch.as_tensor(r0)
+            if pupil is not None and not torch.is_tensor(pupil):
+                pupil = torch.as_tensor(pupil)
+            if phase_var is not None and not torch.is_tensor(phase_var):
+                phase_var = torch.as_tensor(phase_var)
+            if phase_var_ideal is not None and not torch.is_tensor(phase_var_ideal):
+                phase_var_ideal = torch.as_tensor(phase_var_ideal)
+
+        self.phi = phi.contiguous()
+        self.z = z.contiguous()
+
+        self.r0 = r0.contiguous() if torch.is_tensor(r0) else None
+        self.pupil = pupil.contiguous() if torch.is_tensor(pupil) else None
+        self.phase_var = phase_var.contiguous() if torch.is_tensor(phase_var) else None
+        self.phase_var_ideal = (
+            phase_var_ideal.contiguous() if torch.is_tensor(phase_var_ideal) else None
+        )
+        self.meta = meta
+
         self.n_total = self.phi.shape[0]
 
     def __len__(self):
         return self.n_total
 
     def __getitem__(self, idx: int):
+        # Mantener exactamente la misma salida base del loader antiguo:
+        #   sin extras -> (phi, z)
+        #   con extras -> (phi, z, r0, dr0_like)
+        #
+        # Como el nuevo dataset no tiene dr0, devolvemos phase_var como 4to elemento
+        # si existe; en caso contrario None. Así no cambia el número de outputs.
         if not self.return_extra:
             return self.phi[idx], self.z[idx]
-        return self.phi[idx], self.z[idx], self.r0[idx] if self.r0 is not None else None, self.dr0[idx] if self.dr0 is not None else None
+
+        r0_i = self.r0[idx] if self.r0 is not None else None
+        extra4_i = self.phase_var[idx] if self.phase_var is not None else None
+
+        return self.phi[idx], self.z[idx], r0_i, extra4_i
 
 
 @torch.no_grad()
@@ -91,7 +202,7 @@ def compute_mode_std_from_subset(
 ) -> torch.Tensor:
     """
     Calcula std por modo (M,) sobre un Subset de InMemoryAtmosphereDataset,
-    sin iterar DataLoader (más rápido y sin pin_memory/workers).
+    sin iterar DataLoader.
 
     Devuelve tensor float32 en CPU.
     """
@@ -103,12 +214,10 @@ def compute_mode_std_from_subset(
     if len(indices) == 0:
         raise ValueError("Subset vacío: no puedo estimar std por modo")
 
-    # stats en float32 para estabilidad numérica
     sum1 = None
     sum2 = None
     n = 0
 
-    # z está en CPU RAM; indexar en chunks evita copias enormes
     for s in range(0, len(indices), chunk_size):
         idx = torch.as_tensor(indices[s:s + chunk_size], dtype=torch.long)
         z = ds.z.index_select(0, idx).to(dtype=torch.float32)  # (B,M)
@@ -140,17 +249,18 @@ def maybe_save_mode_std(
     Si no existe (o overwrite=True), calcula std por modo sobre train_subset y lo guarda en:
       <dataset_dir>/<mode_std_filename>
 
-    Guarda un dict con:
-      - mode_std: Tensor (M,) float32 CPU
-      - n_train: int
-      - chunk_size: int
-      - eps: float
+    Si dataset_dir es un archivo, guarda mode_std junto al archivo.
     """
-    os.makedirs(dataset_dir, exist_ok=True)
-    out_path = os.path.join(dataset_dir, mode_std_filename)
+    if os.path.isfile(dataset_dir):
+        base_dir = os.path.dirname(dataset_dir) or "."
+    else:
+        base_dir = dataset_dir
+
+    os.makedirs(base_dir, exist_ok=True)
+    out_path = os.path.join(base_dir, mode_std_filename)
 
     if (not overwrite) and os.path.exists(out_path):
-        return out_path  # ya existe
+        return out_path
 
     mode_std = compute_mode_std_from_subset(train_subset, chunk_size=chunk_size, eps=eps)
     payload = {
@@ -169,36 +279,46 @@ def train_val_loader(
     train_frac: float = 0.8,
     seed: int = 1234,
     shuffle_train: bool = True,
-    num_workers: int = 8,             # súbelo según tu CPU
+    num_workers: int = 8,
     pin_memory: bool = True,
     persistent_workers: bool = True,
-    prefetch_factor: int = 4,         # workers pre-cargan batches
-    dtype: torch.dtype | None = None, # si quieres forzar dtype en RAM
+    prefetch_factor: int = 4,
+    dtype: Optional[torch.dtype] = None,
     return_extra: bool = False,
 
-    # --- NUEVO: std por modo para whitening ---
+    # --- std por modo para whitening ---
     compute_and_save_mode_std: bool = False,
     mode_std_filename: str = "mode_std.pt",
     overwrite_mode_std: bool = False,
     mode_std_chunk_size: int = 65536,
     mode_std_eps: float = 1e-8,
     return_mode_std: bool = False,
+
+    # --- nuevo: archivo único del dataset ---
+    dataset_filename: Optional[str] = None,
 ):
     """
     Crea train/val DataLoader sobre un InMemoryAtmosphereDataset.
 
-    Si compute_and_save_mode_std=True:
-      - calcula std por modo (solo sobre TRAIN split) y lo guarda en:
-        <dataset_dir>/<mode_std_filename>
-      - (opcional) si return_mode_std=True también lo retorna como Tensor (M,) float32 CPU.
+    Compatible con:
+      - dataset_dir = ruta a directorio
+      - dataset_dir = ruta directa al archivo .pt/.pth
+
+    Output:
+      - return_mode_std=False -> train_loader, val_loader
+      - return_mode_std=True  -> train_loader, val_loader, mode_std
     """
     ds = InMemoryAtmosphereDataset(
         root_dir=dataset_dir,
+        dataset_filename=dataset_filename,
         dtype=dtype,
         return_extra=return_extra,
     )
 
     n_total = len(ds)
+    if n_total < 2:
+        raise ValueError(f"El dataset debe tener al menos 2 muestras. Recibido: {n_total}")
+
     n_train = int(round(n_total * train_frac))
     n_train = min(max(n_train, 1), n_total - 1)
     n_val = n_total - n_train
@@ -206,7 +326,6 @@ def train_val_loader(
     gen = torch.Generator().manual_seed(seed)
     train_ds, val_ds = random_split(ds, [n_train, n_val], generator=gen)
 
-    # --- (opcional) compute + save std por modo ---
     mode_std = None
     if compute_and_save_mode_std:
         out_path = maybe_save_mode_std(

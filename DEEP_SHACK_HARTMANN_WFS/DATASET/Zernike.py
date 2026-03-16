@@ -1,5 +1,5 @@
 import numpy as np
-
+import torch
 def zernIndex(mode_j):
     n = int((-1.+np.sqrt(8*(mode_j-1)+1))/2.)
     p = (mode_j-(n*(n+1))/2.)
@@ -62,10 +62,27 @@ def get_zernike(pupil, diameter, nModes, remove_piston=1,type="numpy"):
     outFullRes, [resolution, resolution, nModes])
     zDecomposeMat = np.linalg.pinv(outFullRes.reshape(resolution**2,nModes)) # generar matriz para descompocicion en zernike
     zComposeMat = outFullRes # matriz de modos para mapear coeficientes
-    return zDecomposeMat, zComposeMat
 
-def zernike_decompose(phi, zDecomposeMat):
+    if type == "torch":
+        zDecomposeMat, zComposeMat = torch.from_numpy(zDecomposeMat), torch.from_numpy(zComposeMat)
+    return zDecomposeMat, zComposeMat
+def zernike_decompose_np(phi, zDecomposeMat):
     return zDecomposeMat@phi.reshape(-1)
-def zernike_compose(zernike_phi_vector, zComposeMat):
+def zernike_compose_np(zernike_phi_vector, zComposeMat):
     return zComposeMat@zernike_phi_vector
 
+def zernike_decompose_torch(phi, zDecomposeMat):
+    # phi: (B,1,N,N)
+    # zDecomposeMat: (nModes, N*N)
+    phi_flat = phi.flatten(1)                  # (B, N*N)
+    return phi_flat @ zDecomposeMat.T          # (B, nModes)
+
+def zernike_compose_torch(zernike_phi_vector, zComposeMat):
+    # zernike_phi_vector: (B, nModes)
+    # zComposeMat: (N, N, nModes)
+    B = zernike_phi_vector.shape[0]
+    N = zComposeMat.shape[0]
+
+    zComposeFlat = zComposeMat.reshape(-1, zComposeMat.shape[-1])   # (N*N, nModes)
+    phi_flat = zernike_phi_vector @ zComposeFlat.T                  # (B, N*N)
+    return phi_flat.reshape(B, 1, N, N)                             # (B,1,N,N)

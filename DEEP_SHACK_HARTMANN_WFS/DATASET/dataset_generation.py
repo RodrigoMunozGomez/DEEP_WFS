@@ -1,495 +1,681 @@
-import torch
-import numpy as np
-from DATASET.Zernike import *
-from DATASET.vonkarman_generator import VonKarmanPhaseScreenGenerator
-from GENERAL_FUNCTIONS.functions_torch import * 
-import os, json, csv
-import numpy as np
-import torch
+from typing import Optional, Union, Dict, Any
 import matplotlib.pyplot as plt
+from pathlib import Path
+import numpy as np
+import torch
+import json
+import math
+import time
 
-# ---------------------------
-# Zernike helpers (robustos)
-# ---------------------------
-
-def _as_decompose_2d(D: torch.Tensor, N: int, nModes: int) -> torch.Tensor:
+def circular_pupil(n: int, *, device=None, dtype=torch.float32, soft_edge_px: float = 0.0):
     """
-    Devuelve D en forma 2D para decompose:
-      - (nModes, P)  o  (P, nModes)
-    Acepta también:
-      - (nModes, N, N) o (N, N, nModes)
-    """
-    P = N * N
-    if D.ndim == 2:
-        return D
-    if D.ndim == 3:
-        if D.shape == (nModes, N, N):
-            return D.reshape(nModes, P)          # (nModes, P)
-        if D.shape == (N, N, nModes):
-            return D.reshape(P, nModes)          # (P, nModes)
-    raise ValueError(f"zDecomposeMat shape no soportado: {tuple(D.shape)}")
+    Genera una pupila circular centrada en una matriz n×n, con el radio máximo que cabe.
 
-def _as_compose_2d(C: torch.Tensor, N: int, nModes: int) -> torch.Tensor:
-    """
-    Devuelve C en forma 2D para compose:
-      - (P, nModes) o (nModes, P)
-    Acepta también:
-      - (N, N, nModes) o (nModes, N, N)
-    """
-    P = N * N
-    if C.ndim == 2:
-        return C
-    if C.ndim == 3:
-        if C.shape == (N, N, nModes):
-            return C.reshape(P, nModes)          # (P, nModes)
-        if C.shape == (nModes, N, N):
-            return C.reshape(nModes, P)          # (nModes, P)
-    raise ValueError(f"zComposeMat shape no soportado: {tuple(C.shape)}")
+    - Si soft_edge_px == 0: retorna máscara float 0/1 (borde duro).
+    - Si soft_edge_px  > 0: retorna máscara suave en [0,1] con transición coseno.
 
-def zernike_decompose_batch(phi: torch.Tensor, zDecomposeMat: torch.Tensor) -> torch.Tensor:
+    Retorna: (pupil, radius_px)
+      pupil: (n, n)
+      radius_px: float
     """
-    phi: [B,1,N,N]
-    return: [B,nModes]
+    if n <= 0:
+        raise ValueError("n debe ser > 0")
+
+    # Centro geométrico
+    cx = (n - 1) / 2.0
+    cy = (n - 1) / 2.0
+
+    # Radio máximo que cabe (hasta el borde más cercano)
+    radius_px = min(cx, cy, (n - 1 - cx), (n - 1 - cy))
+
+    y = torch.arange(n, device=device, dtype=torch.float32)
+    x = torch.arange(n, device=device, dtype=torch.float32)
+    X, Y = torch.meshgrid(x, y, indexing="xy")
+    R = torch.sqrt((X - cx) ** 2 + (Y - cy) ** 2)
+
+    if soft_edge_px <= 0.0:
+        pupil = (R <= radius_px).to(dtype)
+        return pupil
+
+    # Borde suave: 1 dentro, transición coseno en [r, r+w], 0 fuera
+    w = float(soft_edge_px)
+    pupil = torch.ones((n, n), device=device, dtype=torch.float32)
+    pupil = torch.where(R >= (radius_px + w), torch.zeros_like(pupil), pupil)
+
+    trans = (R > radius_px) & (R < (radius_px + w))
+    t = (R[trans] - radius_px) / w  # 0..1
+    pupil[trans] = 0.5 * (1.0 + torch.cos(torch.pi * t))  # 1 -> 0 suave
+
+    return pupil.to(dtype)
+
+def zernIndex(mode_j):
+    n = int((-1.+np.sqrt(8*(mode_j-1)+1))/2.)
+    p = (mode_j-(n*(n+1))/2.)
+    k = n % 2
+    m = int((p+k)/2.)*2 - k
+    if m != 0:
+        if mode_j % 2 == 0:
+            s = 1
+        else:
+            s = -1
+        m *= s
+    return [n, m]
+def zernikeRadialFunc(n, m, r):
+    try:
+        factorial = np.math.factorial
+    except:
+        import scipy
+        factorial = scipy.special.factorial
+    R = np.zeros(r.shape)
+    for i in range(0, int((n - m) / 2) + 1):
+        R += np.array(r**(n - 2 * i) * (((-1)**(i)) *
+                                        factorial(n - i)) /
+                        (factorial(i) *
+                            factorial(int(0.5 * (n + m) - i)) *
+                            factorial(int(0.5 * (n - m) - i))),
+                        dtype='float')
+    return R
+def get_zernike(pupil, diameter, nModes, remove_piston=1,type="numpy"):
+    resolution = pupil.shape[0]
+    pupilLogical = np.where(np.reshape(pupil, resolution*resolution) > 0)
+    X,Y = np.where(pupil > 0)
+    X = (X-(resolution + resolution %
+        2-1)/2) / resolution * diameter
+    Y = (Y-(resolution + resolution %
+            2-1)/2) / resolution * diameter
+    
+    R = np.sqrt(X**2 + Y**2)
+    R = R/R.max()
+    theta = np.arctan2(Y,X)
+    outFullRes = np.zeros([resolution**2,nModes])
+
+    for i in range(remove_piston,nModes + remove_piston):
+        n, m = zernIndex(i+1)
+        if m == 0:
+            Z = np.sqrt(n+1) * zernikeRadialFunc(n, 0, R)
+        else:
+            if m > 0:  # j is even
+                Z = np.sqrt(2*(n+1)) * zernikeRadialFunc(n,
+                                                    m, R) * np.cos(m * theta)
+            else:  # i is odd
+                m = abs(m)
+                Z = np.sqrt(2*(n+1)) * zernikeRadialFunc(n,
+                                                    m, R) * np.sin(m * theta)
+        # if n!=0 and m!=0:
+        if n != 0:
+            Z -= Z.mean()
+            Z *= (1/np.std(Z))
+        outFullRes[pupilLogical, i-remove_piston] = Z
+    outFullRes = np.reshape(
+    outFullRes, [resolution, resolution, nModes])
+    zDecomposeMat = np.linalg.pinv(outFullRes.reshape(resolution**2,nModes)) # generar matriz para descompocicion en zernike
+    zComposeMat = outFullRes # matriz de modos para mapear coeficientes
+    return zDecomposeMat, zComposeMat
+
+#def zernike_decompose(phi, zDecomposeMat):
+#    return zDecomposeMat@phi.reshape(-1)
+#def zernike_compose(zernike_phi_vector, zComposeMat):
+#    return zComposeMat@zernike_phi_vector
+
+import torch
+
+def zernike_decompose(phi, zDecomposeMat):
     """
-    assert phi.ndim == 4 and phi.shape[1] == 1, f"phi debe ser [B,1,N,N], llegó {phi.shape}"
-    B, _, N, N2 = phi.shape
-    assert N == N2
-    P = N * N
+    phi:                torch.Tensor de forma [nSamples, 1, N, N]
+                        (también acepta [nSamples, N, N], [1, N, N] o [N, N])
+    zDecomposeMat:      numpy array o torch.Tensor de forma [nZernike, N*N]
 
-    # aplanar
-    x = phi.reshape(B, P)  # [B,P]
+    return:             torch.Tensor de forma [nSamples, nZernike]
+    """
+    if not torch.is_tensor(phi):
+        phi = torch.as_tensor(phi)
 
-    # normalizar forma de D
-    # nModes lo inferimos desde D
-    nModes = zDecomposeMat.shape[0] if (zDecomposeMat.ndim == 2 and zDecomposeMat.shape[0] != P) else \
-             zDecomposeMat.shape[-1] if zDecomposeMat.ndim == 3 else \
-             zDecomposeMat.shape[1]
-    D2 = _as_decompose_2d(zDecomposeMat, N=N, nModes=nModes).to(device=phi.device, dtype=phi.dtype)
+    # Normalizar dimensiones de phi
+    if phi.ndim == 2:          # [N, N]
+        phi = phi.unsqueeze(0).unsqueeze(0)   # [1, 1, N, N]
+    elif phi.ndim == 3:        # [B, N, N] o [1, N, N]
+        phi = phi.unsqueeze(1)                # [B, 1, N, N]
+    elif phi.ndim != 4:
+        raise ValueError(
+            f"phi debe tener forma [B,1,N,N], [B,N,N], [1,N,N] o [N,N]. "
+            f"Recibido: {tuple(phi.shape)}"
+        )
 
-    if D2.shape[1] == P:          # (nModes, P)
-        return x @ D2.T           # [B,nModes]
-    elif D2.shape[0] == P:        # (P, nModes)
-        return x @ D2             # [B,nModes]
+    B, C, N, M = phi.shape
+    if C != 1:
+        raise ValueError(f"Se esperaba un solo canal en phi. Recibido C={C}.")
+    if N != M:
+        raise ValueError(f"phi debe ser cuadrada. Recibido: {N}x{M}.")
+
+    # Asegurar que la matriz esté en el mismo device/dtype que phi
+    zDecomposeMat = torch.as_tensor(
+        zDecomposeMat, dtype=phi.dtype, device=phi.device
+    )
+
+    if zDecomposeMat.ndim != 2:
+        raise ValueError(
+            f"zDecomposeMat debe tener forma [nZernike, N*N]. "
+            f"Recibido: {tuple(zDecomposeMat.shape)}"
+        )
+
+    if zDecomposeMat.shape[1] != N * N:
+        raise ValueError(
+            f"Incompatibilidad de dimensiones: zDecomposeMat.shape[1]={zDecomposeMat.shape[1]} "
+            f"pero phi tiene N*N={N*N}."
+        )
+
+    phi_flat = phi.reshape(B, N * N)                  # [B, N*N]
+    zernike_phi_vector = phi_flat @ zDecomposeMat.T   # [B, nZernike]
+
+    return zernike_phi_vector
+
+
+def zernike_compose(zernike_phi_vector, zComposeMat):
+    """
+    zernike_phi_vector: torch.Tensor de forma [nSamples, nZernike]
+                        (también acepta [nZernike])
+    zComposeMat:        numpy array o torch.Tensor de forma [N, N, nZernike]
+                        (también acepta [N*N, nZernike])
+
+    return:             torch.Tensor de forma [nSamples, 1, N, N]
+    """
+    if not torch.is_tensor(zernike_phi_vector):
+        zernike_phi_vector = torch.as_tensor(zernike_phi_vector)
+
+    # Normalizar dimensiones del vector
+    if zernike_phi_vector.ndim == 1:   # [nZernike]
+        zernike_phi_vector = zernike_phi_vector.unsqueeze(0)   # [1, nZernike]
+    elif zernike_phi_vector.ndim != 2:
+        raise ValueError(
+            f"zernike_phi_vector debe tener forma [B, nZernike] o [nZernike]. "
+            f"Recibido: {tuple(zernike_phi_vector.shape)}"
+        )
+
+    zComposeMat = torch.as_tensor(
+        zComposeMat, dtype=zernike_phi_vector.dtype, device=zernike_phi_vector.device
+    )
+
+    if zComposeMat.ndim == 3:
+        N, M, nModes = zComposeMat.shape
+        if N != M:
+            raise ValueError(
+                f"zComposeMat debe ser cuadrada en sus dos primeras dimensiones. "
+                f"Recibido: {tuple(zComposeMat.shape)}"
+            )
+        zComposeFlat = zComposeMat.reshape(N * N, nModes)   # [N*N, nZernike]
+    elif zComposeMat.ndim == 2:
+        N2, nModes = zComposeMat.shape
+        N = int(N2**0.5)
+        if N * N != N2:
+            raise ValueError(
+                f"Si zComposeMat tiene forma [N*N, nZernike], la primera dimensión "
+                f"debe ser un cuadrado perfecto. Recibido: {N2}."
+            )
+        zComposeFlat = zComposeMat
     else:
-        raise ValueError(f"zDecomposeMat 2D incompatible: {tuple(D2.shape)} con P={P}")
+        raise ValueError(
+            f"zComposeMat debe tener forma [N,N,nZernike] o [N*N,nZernike]. "
+            f"Recibido: {tuple(zComposeMat.shape)}"
+        )
 
-def zernike_compose_batch(coefs: torch.Tensor, zComposeMat: torch.Tensor, N: int) -> torch.Tensor:
-    """
-    coefs: [B,nModes]
-    return: [B,1,N,N]
-    """
-    assert coefs.ndim == 2, f"coefs debe ser [B,nModes], llegó {coefs.shape}"
-    B, nModes = coefs.shape
-    P = N * N
+    if zernike_phi_vector.shape[1] != nModes:
+        raise ValueError(
+            f"Incompatibilidad de dimensiones: zernike_phi_vector.shape[1]={zernike_phi_vector.shape[1]} "
+            f"pero zComposeMat tiene nZernike={nModes}."
+        )
 
-    C2 = _as_compose_2d(zComposeMat, N=N, nModes=nModes).to(device=coefs.device, dtype=coefs.dtype)
+    phi_flat = zernike_phi_vector @ zComposeFlat.T    # [B, N*N]
+    phi = phi_flat.reshape(-1, 1, N, N)              # [B, 1, N, N]
 
-    if C2.shape == (P, nModes):
-        phi_flat = coefs @ C2.T   # [B,P]
-    elif C2.shape == (nModes, P):
-        phi_flat = coefs @ C2     # [B,P]
-    else:
-        raise ValueError(f"zComposeMat 2D incompatible: {tuple(C2.shape)} con (P,nModes)=({P},{nModes})")
+    return phi
 
-    return phi_flat.reshape(B, 1, N, N)
+# -----------------------------
+# Utilities
+# -----------------------------
+def _resolve_device(device: Union[str, torch.device]) -> torch.device:
+    dev = torch.device(device)
 
-# ---------------------------
-# Teoría (curvas "ideales")
-# ---------------------------
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError(f"Se solicitó device='{device}', pero CUDA no está disponible.")
+        if dev.index is not None and dev.index >= torch.cuda.device_count():
+            raise ValueError(
+                f"Se solicitó device='{device}', pero solo hay "
+                f"{torch.cuda.device_count()} dispositivo(s) CUDA disponible(s)."
+            )
+    return dev
 
-def kolmogorov_rms_noll(dr0: torch.Tensor) -> torch.Tensor:
-    """
-    Noll/Wilson: sigma^2 ~= 1.0299 (D/r0)^(5/3)  =>  sigma = sqrt(1.0299)*dr0^(5/6)
-    """
-    return torch.sqrt(torch.tensor(1.0299, dtype=dr0.dtype, device=dr0.device)) * dr0.pow(5/6)
 
-def vonkarman_rms_psd_integral(
-    dr0: torch.Tensor,
+def _pick_default_batch(device: torch.device, resolution: int, dtype: torch.dtype, n_samples: int) -> int:
+    if n_samples <= 0:
+        return 1
+
+    if device.type == "cuda":
+        base = 64
+        if resolution >= 512:
+            base = 16
+        if dtype == torch.float64:
+            base = max(4, base // 4)
+        return min(base, n_samples)
+
+    base = 8
+    if resolution >= 512:
+        base = 4
+    return min(base, n_samples)
+
+
+def _sample_r0_uniform(
+    n_samples: int,
+    r0_min: float,
+    r0_max: float,
     *,
-    diameter: float,
-    L0: float,
-    pupil: torch.Tensor,
-    dx: float,
-    dtype=torch.float64,
-    device="cpu",
+    device: torch.device,
+    dtype: torch.dtype,
+    seed: Optional[int] = None,
 ) -> torch.Tensor:
-    """
-    Calcula sigma(phi) (piston-removida) integrando PSD vK en una grilla discreta:
-      Cphi(f)=0.023 r0^(-5/3) (f^2 + 1/L0^2)^(-11/6)
+    if n_samples < 1:
+        raise ValueError("n_samples must be >= 1")
+    if r0_min <= 0 or r0_max <= 0:
+        raise ValueError("r0_min and r0_max must be > 0")
+    if r0_max < r0_min:
+        raise ValueError("r0_max must be >= r0_min")
 
-    Usa filtro piston discreto:
-      F(f) = 1 - |P~(f)|^2 / |P~(0)|^2
-    y suma: sigma^2 ~= sum Cphi(f)*F(f)*df^2
-    """
-    # todo en CPU/doble para estabilidad
-    pupil = pupil.to(device=device, dtype=dtype)
-    N = pupil.shape[0]
-    assert pupil.shape[0] == pupil.shape[1]
+    if r0_max == r0_min:
+        return torch.full((n_samples,), r0_min, device=device, dtype=dtype)
 
-    # FFT del pupil
-    Ptilde = torch.fft.fft2(pupil)
-    A0 = torch.abs(Ptilde[0, 0])**2
-    filt = 1.0 - (torch.abs(Ptilde)**2) / (A0 + 1e-30)
-    filt = torch.clamp(filt, min=0.0)
+    g = torch.Generator(device=device)
+    if seed is None:
+        g.seed()
+    else:
+        g.manual_seed(int(seed))
 
-    # grilla de frecuencias (cycles/m)
-    fx = torch.fft.fftfreq(N, d=dx).to(device=device, dtype=dtype)
-    fy = torch.fft.fftfreq(N, d=dx).to(device=device, dtype=dtype)
-    FY, FX = torch.meshgrid(fy, fx, indexing="ij")
-    f2 = FX**2 + FY**2
+    u = torch.rand((n_samples,), generator=g, device=device, dtype=dtype)
+    return r0_min + (r0_max - r0_min) * u
 
-    df = 1.0 / (N * dx)
-    dA_f = (df**2)
 
-    # r0 desde dr0
-    r0 = (torch.tensor(diameter, dtype=dtype, device=device) / dr0.to(dtype=dtype, device=device)).clamp(min=1e-12)
+# -----------------------------
+# Core generator: batched r0
+# -----------------------------
+@torch.no_grad()
+def _ft_sh_phase_screen_r0_batch_torch(
+    resolution: int,
+    pixel_pitch: float,
+    r0_batch: torch.Tensor,
+    L0: float,
+    l0: float = 1e-10,
+    *,
+    seed_base: Optional[int] = None,
+    device: torch.device,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    N = int(resolution)
+    if N < 2:
+        raise ValueError("resolution must be >= 2")
+    if pixel_pitch <= 0:
+        raise ValueError("pixel_pitch must be > 0")
+    if L0 <= 0:
+        raise ValueError("L0 must be > 0")
+    if l0 <= 0:
+        raise ValueError("l0 must be > 0")
 
-    # PSD base (sin r0)
-    invL0_2 = (1.0 / torch.tensor(L0, dtype=dtype, device=device))**2
-    base = (f2 + invL0_2).pow(-11/6)
+    if r0_batch.ndim != 1:
+        raise ValueError("r0_batch must be a 1D tensor of shape (B,)")
+    B = int(r0_batch.shape[0])
+    if B < 1:
+        raise ValueError("Batch must be >= 1")
 
-    # constante 0.023
-    C0 = torch.tensor(0.023, dtype=dtype, device=device)
+    work_dtype = torch.float64 if out_dtype == torch.float32 else out_dtype
+    complex_dtype = torch.complex128 if work_dtype == torch.float64 else torch.complex64
 
-    # integrar por cada r0: sigma^2 = 0.023*r0^(-5/3)*sum(base*filt)*df^2
-    integ = torch.sum(base * filt) * dA_f
-    sigma2 = C0 * r0.pow(-5/3) * integ
-    sigma = torch.sqrt(torch.clamp(sigma2, min=0.0))
+    r0_batch = r0_batch.to(device=device, dtype=work_dtype)
 
-    return sigma.to(dr0.device, dr0.dtype)
+    del_f = 1.0 / (N * pixel_pitch)
+    fx_1d = (torch.arange(-N / 2.0, N / 2.0, device=device, dtype=work_dtype) * del_f)
+    fx, fy = torch.meshgrid(fx_1d, fx_1d, indexing="xy")
+    f = torch.sqrt(fx**2 + fy**2)
 
-# ---------------------------
-# Preview figure
-# ---------------------------
+    fm = 5.92 / l0 / (2.0 * math.pi)
+    f0 = 1.0 / L0
 
-def _save_last_preview(phi_last_1: torch.Tensor, z_last_1: torch.Tensor, zComposeMat: torch.Tensor, out_path: str):
-    """
-    phi_last_1: [1,1,N,N] en torch
-    z_last_1:   [1,nModes]
-    """
-    with torch.no_grad():
-        N = phi_last_1.shape[-1]
-        phi_rec = zernike_compose_batch(z_last_1, zComposeMat, N=N)  # [1,1,N,N]
-        resid = phi_last_1 - phi_rec
+    PSD_base = (
+        0.023
+        * torch.exp(-1.0 * (f / fm) ** 2)
+        / ((f**2 + f0**2) ** (11.0 / 6.0))
+    )
+    PSD_base[N // 2, N // 2] = 0.0
 
-        # CPU para plot
-        a = phi_last_1[0,0].detach().cpu()
-        b = phi_rec[0,0].detach().cpu()
-        c = resid[0,0].detach().cpu()
+    r0_factor = (r0_batch ** (-5.0 / 3.0)).view(B, 1, 1)
+    PSD_phi = PSD_base.view(1, N, N) * r0_factor
 
-        m = float(a.abs().max().clamp(min=1e-12))  # "máximo del primero" (abs para escala simétrica)
+    real = torch.empty((B, N, N), device=device, dtype=work_dtype)
+    imag = torch.empty((B, N, N), device=device, dtype=work_dtype)
 
-        fig, axs = plt.subplots(1, 3, figsize=(12, 4), dpi=140)
-        im0 = axs[0].imshow(a, vmin=-m, vmax=m); axs[0].set_title("phi (última)"); axs[0].axis("off")
-        im1 = axs[1].imshow(b, vmin=-m, vmax=m); axs[1].set_title("phi_rec (Zernike)"); axs[1].axis("off")
-        im2 = axs[2].imshow(c, vmin=-m, vmax=m); axs[2].set_title("residual (phi-phi_rec)"); axs[2].axis("off")
-        plt.tight_layout()
-        plt.savefig(out_path, bbox_inches="tight")
-        plt.close(fig)
+    for k in range(B):
+        gk = torch.Generator(device=device)
+        if seed_base is None:
+            gk.seed()
+        else:
+            gk.manual_seed(int(seed_base + k))
+        real[k].normal_(generator=gk)
+        imag[k].normal_(generator=gk)
 
-# ---------------------------
-# Dataset generator (REHECHO)
-# ---------------------------
+    cn = torch.complex(real, imag).to(complex_dtype)
+    cn = cn * (torch.sqrt(PSD_phi).to(work_dtype) * del_f)
+
+    cn_shifted = torch.fft.fftshift(cn, dim=(-2, -1))
+    phs_hi = torch.fft.fft2(cn_shifted, dim=(-2, -1))
+    phs_hi = torch.fft.fftshift(phs_hi, dim=(-2, -1)).real.to(work_dtype)
+
+    D = N * pixel_pitch
+    coords = (torch.arange(-N / 2.0, N / 2.0, device=device, dtype=work_dtype) * pixel_pitch)
+    x, y = torch.meshgrid(coords, coords, indexing="xy")
+
+    phs_lo = torch.zeros((B, N, N), device=device, dtype=work_dtype)
+
+    two_pi = 2.0 * math.pi
+    i_unit = torch.tensor(1j, device=device, dtype=complex_dtype)
+
+    for p in range(1, 4):
+        del_f_lo = 1.0 / ((3**p) * D)
+
+        fx_3 = (torch.arange(-1, 2, device=device, dtype=work_dtype) * del_f_lo)
+        fxl, fyl = torch.meshgrid(fx_3, fx_3, indexing="xy")
+        fl = torch.sqrt(fxl**2 + fyl**2)
+
+        PSD_base_lo = (
+            0.023
+            * torch.exp(-1.0 * (fl / fm) ** 2)
+            / ((fl**2 + f0**2) ** (11.0 / 6.0))
+        )
+        PSD_base_lo[1, 1] = 0.0
+
+        PSD_phi_lo = PSD_base_lo.view(1, 3, 3) * r0_factor
+
+        cnr = torch.empty((B, 3, 3), device=device, dtype=work_dtype)
+        cni = torch.empty((B, 3, 3), device=device, dtype=work_dtype)
+
+        for k in range(B):
+            gk = torch.Generator(device=device)
+            if seed_base is None:
+                gk.seed()
+            else:
+                gk.manual_seed(int(seed_base + 1000 * p + k))
+            cnr[k].normal_(generator=gk)
+            cni[k].normal_(generator=gk)
+
+        cn_lo = torch.complex(cnr, cni).to(complex_dtype)
+        cn_lo = cn_lo * (torch.sqrt(PSD_phi_lo).to(work_dtype) * del_f_lo)
+
+        SH = torch.zeros((B, N, N), device=device, dtype=complex_dtype)
+
+        for i in range(0, 2):
+            for j in range(0, 2):
+                phase = two_pi * (fxl[i, j] * x + fyl[i, j] * y)
+                ej = torch.exp(i_unit * phase)
+                SH = SH + cn_lo[:, i, j][:, None, None] * ej[None, :, :]
+
+        phs_lo = phs_lo + SH.real.to(work_dtype)
+
+    phs_lo = phs_lo - phs_lo.mean(dim=(-2, -1), keepdim=True)
+    phs = phs_lo + phs_hi
+
+    return phs.to(out_dtype)
 
 def generate_atmosphere_dataset(
-    out_dir: str,
+    out_dir: Union[str, Path],
     *,
-    device: str = "cuda:0",
+    n_samples: int,
+    resolution: int,
+    diameter: float,
+    L0: float,
+    l0: float = 1e-10,
+    r0_min: float = 0.05,
+    r0_max: float = 1.0,
+    device: Union[str, torch.device] = "cpu",
     dtype: torch.dtype = torch.float32,
-
-    nModes: int = 68,
-    dr0_range: tuple[float, float] = (10.0, 100.0),  # dr0 = D/r0
-    diameter: float = 3.0,
-
-    nSamples: int = 10000,
-    nRes: int = 128,
-
-    l0: float = 0.001,
-    L0: float = 25.0,
-
-    min_batch: int = 100,       # tu restricción
-    part_size: int = 5000,      # shards (puede NO dividir nSamples; último shard parcial)
-    seed: int | None = 1234,
-
-    save_on_cpu: bool = True,
-    preview_name: str = "preview_last.png",
-
-    stats_name_pt: str = "r0_stats.pt",
-    stats_name_csv: str = "r0_stats.csv",
-    plot_vs_dr0: str = "r0_stats_vs_dr0.png",
-    plot_vs_r0: str = "r0_stats_vs_r0.png",
-):
+    batch_size: Optional[int] = None,
+    seed_r0: Optional[int] = None,
+    seed_phase: Optional[int] = None,
+    nModes: Optional[int] = None,
+    remove_piston: int = 1,
+    pupil_soft_edge_px: float = 0.0,
+    return_tensor: bool = False,
+    dataset_name: str = "atmos_phase_dataset.pth",
+    plot_name: str = "r0_distribution.png",
+    variance_plot_name: str = "phase_variance_vs_r0.png",
+) -> Optional[Dict[str, torch.Tensor]]:
     """
-    Guarda shards:
-      - atm_partXXXX.pt : dict con
-          phi     [part,1,nRes,nRes]
-          zernike [part,nModes]
-          r0      [part]
-          dr0     [part]
+    Crea dataset:
+      X:              (n_samples, 1, resolution, resolution) en CPU
+      zernike:        (n_samples, nZernike) en CPU
+      r0:             (n_samples,) en CPU
+      pupil:          (resolution, resolution) en CPU
 
-    Ahora:
-      - Funciona para cualquier nSamples múltiplo de min_batch
-      - part_size NO necesita dividir nSamples (último shard parcial)
-      - dr0_vec usa steps = min(100, total_batches) para evitar bins vacíos
+    Cambios:
+      - ahora se especifica diameter en vez de pixel_pitch
+      - pixel_pitch se calcula internamente como diameter / resolution
+      - la pupila se genera internamente con circular_pupil(...)
+      - la descomposición de Zernike se calcula batch a batch usando la pupila generada
     """
+    if n_samples < 1:
+        raise ValueError("n_samples must be >= 1")
+    if resolution < 2:
+        raise ValueError("resolution must be >= 2")
+    if diameter <= 0:
+        raise ValueError("diameter must be > 0")
+    if L0 <= 0:
+        raise ValueError("L0 must be > 0")
+    if l0 <= 0:
+        raise ValueError("l0 must be > 0")
+    if r0_min <= 0 or r0_max <= 0:
+        raise ValueError("r0_min and r0_max must be > 0")
+    if r0_max < r0_min:
+        raise ValueError("r0_max must be >= r0_min")
 
-    # checks mínimos (solo lo necesario)
-    assert nSamples % min_batch == 0, f"nSamples debe ser múltiplo de {min_batch}"
-    assert part_size % min_batch == 0, f"part_size debe ser múltiplo de {min_batch}"
-    assert nSamples > 0, "nSamples debe ser > 0"
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    os.makedirs(out_dir, exist_ok=True)
+    device = _resolve_device(device)
+    pixel_pitch = float(diameter) / float(resolution)
 
-    # seeds
-    if seed is not None:
-        torch.manual_seed(seed)
-        if "cuda" in str(device):
-            torch.cuda.manual_seed_all(seed)
-
-    # pupil + zernike mats
-    telescope_pupil = circular_pupil(nRes, device=device).to(dtype=dtype)  # [N,N]
-    zDecomposeMat_np, zComposeMat_np = get_zernike(
-        pupil=telescope_pupil.detach().cpu(),
-        diameter=diameter,
-        nModes=nModes,
-    )
-    zDecomposeMat = torch.from_numpy(zDecomposeMat_np).to(device=device, dtype=dtype)
-    zComposeMat   = torch.from_numpy(zComposeMat_np).to(device=device, dtype=dtype)
-
-    # generator
-    vk_atm = VonKarmanPhaseScreenGenerator(
-        nRes, diameter, L0=L0, l0=l0, batch_size=min_batch
+    # -------- Generar pupila interna --------
+    pupil = circular_pupil(
+        resolution,
+        device=device,
+        dtype=dtype,
+        soft_edge_px=pupil_soft_edge_px,
     )
 
-    # batches totales
-    total_batches = nSamples // min_batch
+    # -------- Preparar matriz de descomposición de Zernike --------
+    zernike_enabled = nModes is not None
 
-    # IMPORTANT: no forzar 100 dr0 si no alcanzan batches
-    n_dr0 = min(100, total_batches)
-    dr0_vec = torch.linspace(dr0_range[0], dr0_range[1], steps=n_dr0, device=device, dtype=dtype)
-    r0_vec  = (torch.tensor(diameter, device=device, dtype=dtype) / dr0_vec)  # [n_dr0]
+    zDecomposeMat = None
+    n_zernike = None
 
-    # schedule de batches por dr0: lo más parejo posible
-    # base batches por dr0 y un resto distribuido al inicio
-    base = total_batches // n_dr0
-    rem  = total_batches % n_dr0
-    batches_per_dr0 = torch.full((n_dr0,), base, device=device, dtype=torch.int64)
-    if rem > 0:
-        batches_per_dr0[:rem] += 1  # primeros rem dr0 reciben 1 batch extra
+    if zernike_enabled:
+        pupil_np = pupil.detach().cpu().numpy()
 
-    # stats buffers (por dr0)
-    pupil_mask = (telescope_pupil > 0.5)  # bool [N,N]
-    stats_sum   = torch.zeros(n_dr0, device=device, dtype=torch.float64)
-    stats_sumsq = torch.zeros(n_dr0, device=device, dtype=torch.float64)
-    stats_count = torch.zeros(n_dr0, device=device, dtype=torch.int64)
+        zDecomposeMat_np, _ = get_zernike(
+            pupil=pupil_np,
+            diameter=diameter,
+            nModes=nModes,
+            remove_piston=remove_piston,
+        )
 
-    # metadata
-    meta = {
-        "out_dir": out_dir,
-        "device": str(device),
-        "dtype": str(dtype),
-        "nModes": int(nModes),
-        "diameter": float(diameter),
-        "nRes": int(nRes),
-        "nSamples": int(nSamples),
-        "part_size": int(part_size),
-        "min_batch": int(min_batch),
-        "L0": float(L0),
-        "l0": float(l0),
-        "dr0_range": [float(dr0_range[0]), float(dr0_range[1])],
-        "dr0_vec_len": int(n_dr0),
-        "total_batches": int(total_batches),
-        "batches_per_dr0": batches_per_dr0.detach().cpu().tolist(),
-        "seed": None if seed is None else int(seed),
-        "save_on_cpu": bool(save_on_cpu),
-        "files": [],
-        "preview": preview_name,
-        "stats_pt": stats_name_pt,
-        "stats_csv": stats_name_csv,
-        "plots": [plot_vs_dr0, plot_vs_r0],
-        "theory": {
-            "kolmogorov_noll_sigma2": "1.0299*(D/r0)^(5/3)",
-            "vonkarman_psd": "0.023*r0^(-5/3)*(f^2+1/L0^2)^(-11/6) integrated with piston filter",
-        },
-    }
-    meta_path = os.path.join(out_dir, "meta.txt")
-    with open(meta_path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(meta, indent=2, ensure_ascii=False))
+        zDecomposeMat = torch.as_tensor(zDecomposeMat_np, dtype=dtype, device=device)
 
-    # helper para crear buffers del shard (permite último shard parcial)
-    def _alloc_part_buffers(cur_part_size: int):
-        part_phi = torch.empty((cur_part_size, 1, nRes, nRes), device=device, dtype=dtype)
-        part_z   = torch.empty((cur_part_size, nModes), device=device, dtype=dtype)
-        part_r0  = torch.empty((cur_part_size,), device=device, dtype=dtype)
-        part_dr0 = torch.empty((cur_part_size,), device=device, dtype=dtype)
-        return part_phi, part_z, part_r0, part_dr0
+        if zDecomposeMat.ndim != 2:
+            raise ValueError(
+                f"zDecomposeMat debe tener forma [nZernike, N*N]. "
+                f"Recibido: {tuple(zDecomposeMat.shape)}"
+            )
+        if zDecomposeMat.shape[1] != resolution * resolution:
+            raise ValueError(
+                f"Incompatibilidad: zDecomposeMat.shape[1]={zDecomposeMat.shape[1]} "
+                f"pero resolution*resolution={resolution * resolution}."
+            )
 
-    # preview
-    last_phi_1 = None
-    last_z_1 = None
+        n_zernike = int(zDecomposeMat.shape[0])
 
-    global_sample_idx = 0
-    part_idx = 0
+    # -------- 1) Sample r0 en device --------
+    r0_all = _sample_r0_uniform(
+        n_samples=n_samples,
+        r0_min=r0_min,
+        r0_max=r0_max,
+        device=device,
+        dtype=dtype,
+        seed=seed_r0,
+    )
 
-    # inicializar primer shard
-    remaining = nSamples - global_sample_idx
-    cur_part_size = min(part_size, remaining)
-    batches_in_part = cur_part_size // min_batch
-    b_in_part = 0
+    # -------- 2) Batch size --------
+    if batch_size is None:
+        batch_size = _pick_default_batch(device, resolution, dtype, n_samples)
+    if batch_size < 1:
+        batch_size = 1
+    batch_size = min(batch_size, n_samples)
 
-    part_phi, part_z, part_r0, part_dr0 = _alloc_part_buffers(cur_part_size)
+    # -------- 3) Prealloc output en CPU --------
+    X_cpu = torch.empty((n_samples, 1, resolution, resolution), device="cpu", dtype=dtype)
+    r0_cpu = r0_all.detach().to("cpu", dtype=dtype)
+    pupil_cpu = pupil.detach().to("cpu", dtype=dtype)
 
-    # loop por dr0 y batches asignados
-    for i in range(n_dr0):
-        r0_i = float(r0_vec[i].item())
-        dr0_i = float(dr0_vec[i].item())
+    if zernike_enabled:
+        zernike_cpu = torch.empty((n_samples, n_zernike), device="cpu", dtype=dtype)
+    else:
+        zernike_cpu = None
 
-        vk_atm.update_parameters(r0=r0_i)
+    # -------- 4) Generación por batches --------
+    idx = 0
+    while idx < n_samples:
+        b = min(batch_size, n_samples - idx)
+        r0_batch = r0_all[idx:idx + b]
 
-        for _ in range(int(batches_per_dr0[i].item())):
-            # generar batch
-            batch_phi = vk_atm.generate_total_phase().to(device=device, dtype=dtype)  # [B,1,N,N]
-            batch_z = zernike_decompose_batch(batch_phi, zDecomposeMat)              # [B,nModes]
+        seed_base = None if seed_phase is None else int(seed_phase + idx)
 
-            # stats: std dentro de pupila por sample
-            vals = batch_phi[:, 0, :, :][:, pupil_mask]  # [B, nPixInPupil]
-            std_each = torch.std(vals, dim=1, unbiased=False).to(torch.float64)  # [B]
-            stats_sum[i]   += std_each.sum()
-            stats_sumsq[i] += (std_each**2).sum()
-            stats_count[i] += std_each.numel()
+        phs = _ft_sh_phase_screen_r0_batch_torch(
+            resolution=resolution,
+            pixel_pitch=pixel_pitch,
+            r0_batch=r0_batch,
+            L0=L0,
+            l0=l0,
+            seed_base=seed_base,
+            device=device,
+            out_dtype=dtype,
+        )  # (b,N,N)
 
-            # copiar a shard
-            i0 = b_in_part * min_batch
-            i1 = i0 + min_batch
-            part_phi[i0:i1] = batch_phi
-            part_z[i0:i1]   = batch_z
-            part_r0[i0:i1]  = torch.full((min_batch,), r0_i, device=device, dtype=dtype)
-            part_dr0[i0:i1] = torch.full((min_batch,), dr0_i, device=device, dtype=dtype)
+        phs = phs.unsqueeze(1)  # (b,1,N,N)
 
-            # preview
-            last_phi_1 = batch_phi[-1:].detach()
-            last_z_1   = batch_z[-1:].detach()
+        X_cpu[idx:idx + b] = phs.detach().to("cpu", dtype=dtype)
 
-            b_in_part += 1
-            global_sample_idx += min_batch
+        if zernike_enabled:
+            z_batch = zernike_decompose(phs, zDecomposeMat=zDecomposeMat)  # (b,nZernike)
+            zernike_cpu[idx:idx + b] = z_batch.detach().to("cpu", dtype=dtype)
 
-            # ¿Shard lleno o dataset completo?
-            if b_in_part == batches_in_part or global_sample_idx == nSamples:
-                used = b_in_part * min_batch  # número real de samples en este shard
+        idx += b
 
-                out_path = os.path.join(out_dir, f"atm_part{part_idx:04d}.pt")
-                payload = {
-                    "phi":     part_phi[:used].detach().cpu() if save_on_cpu else part_phi[:used].detach(),
-                    "zernike": part_z[:used].detach().cpu()   if save_on_cpu else part_z[:used].detach(),
-                    "r0":      part_r0[:used].detach().cpu()  if save_on_cpu else part_r0[:used].detach(),
-                    "dr0":     part_dr0[:used].detach().cpu() if save_on_cpu else part_dr0[:used].detach(),
-                }
-                torch.save(payload, out_path)
+    # -------- 5) Evaluación de varianza --------
+    phase_var_cpu = X_cpu[:, 0].reshape(n_samples, -1).var(dim=1, unbiased=False)
 
-                meta["files"].append(os.path.basename(out_path))
-                with open(meta_path, "w", encoding="utf-8") as f:
-                    f.write(json.dumps(meta, indent=2, ensure_ascii=False))
+    ideal_base = torch.clamp(r0_cpu, min=torch.finfo(r0_cpu.dtype).eps) ** (-5.0 / 3.0)
 
-                part_idx += 1
-                b_in_part = 0
+    denom = torch.sum(ideal_base * ideal_base)
+    if denom > 0:
+        scale = torch.sum(phase_var_cpu * ideal_base) / denom
+        ideal_var_cpu = scale * ideal_base
+    else:
+        scale = torch.tensor(0.0, dtype=r0_cpu.dtype)
+        ideal_var_cpu = torch.zeros_like(phase_var_cpu)
 
-                # si terminamos dataset, salimos
-                if global_sample_idx == nSamples:
-                    break
+    rel_den = torch.clamp(ideal_var_cpu.abs(), min=torch.finfo(ideal_var_cpu.dtype).eps)
+    variance_relative_error_mean = torch.mean(torch.abs(phase_var_cpu - ideal_var_cpu) / rel_den)
 
-                # crear siguiente shard (posible parcial)
-                remaining = nSamples - global_sample_idx
-                cur_part_size = min(part_size, remaining)
-                batches_in_part = cur_part_size // min_batch
-                part_phi, part_z, part_r0, part_dr0 = _alloc_part_buffers(cur_part_size)
+    # -------- 6) Guardar dataset --------
+    meta: Dict[str, Any] = dict(
+        created_unix=time.time(),
+        n_samples=int(n_samples),
+        resolution=int(resolution),
+        diameter=float(diameter),
+        pixel_pitch=float(pixel_pitch),
+        L0=float(L0),
+        l0=float(l0),
+        r0_min=float(r0_min),
+        r0_max=float(r0_max),
+        r0_sampling="uniform(min,max)",
+        dtype=str(dtype),
+        device_used=str(device),
+        batch_size=int(batch_size),
+        seed_r0=seed_r0,
+        seed_phase=seed_phase,
+        tensor_shape=list(X_cpu.shape),
+        zernike_decomposition=bool(zernike_enabled),
+        n_zernike=None if n_zernike is None else int(n_zernike),
+        nModes=None if nModes is None else int(nModes),
+        remove_piston=int(remove_piston),
+        pupil_soft_edge_px=float(pupil_soft_edge_px),
+        variance_model="Var(phi) ∝ r0^(-5/3) (scaled fit)",
+        variance_scale_fit=float(scale.item()),
+        variance_relative_error_mean=float(variance_relative_error_mean.item()),
+    )
 
-                if "cuda" in str(device):
-                    torch.cuda.empty_cache()
-
-        if global_sample_idx == nSamples:
-            break
-
-    # preview figure
-    if last_phi_1 is not None and last_z_1 is not None:
-        preview_path = os.path.join(out_dir, preview_name)
-        _save_last_preview(last_phi_1, last_z_1, zComposeMat, preview_path)
-
-    # ---------------------------
-    # stats finales + teoría + plots
-    # ---------------------------
-    count = stats_count.clamp(min=1).to(torch.float64)
-    mean_std = (stats_sum / count).to(dtype)
-    var_std  = (stats_sumsq / count) - (mean_std.to(torch.float64)**2)
-    var_std  = torch.clamp(var_std, min=0.0).to(dtype)
-    std_of_std = torch.sqrt(var_std)
-
-    theo_kolm = kolmogorov_rms_noll(dr0_vec)
-
-    dx = float(diameter / nRes)
-    theo_vk = vonkarman_rms_psd_integral(
-        dr0_vec.detach().cpu().to(torch.float64),
-        diameter=diameter,
-        L0=L0,
-        pupil=telescope_pupil.detach().cpu(),
-        dx=dx,
-        dtype=torch.float64,
-        device="cpu",
-    ).to(device=device, dtype=dtype)
-
-    stats = {
-        "dr0": dr0_vec.detach().cpu(),
-        "r0":  r0_vec.detach().cpu(),
-        "mean_std_phi_in_pupil": mean_std.detach().cpu(),
-        "std_of_std_phi_in_pupil": std_of_std.detach().cpu(),
-        "theory_kolmogorov_noll_rms": theo_kolm.detach().cpu(),
-        "theory_vonkarman_psd_rms": theo_vk.detach().cpu(),
-        "batches_per_dr0": batches_per_dr0.detach().cpu(),
-        "samples_per_dr0": (batches_per_dr0 * min_batch).detach().cpu(),
+    save_obj = {
+        "phi": X_cpu,
+        "r0": r0_cpu,
+        "pupil": pupil_cpu,
+        "zernike": zernike_cpu,
+        "phase_var": phase_var_cpu,
+        "phase_var_ideal": ideal_var_cpu,
+        "meta": meta,
     }
 
-    stats_pt_path = os.path.join(out_dir, stats_name_pt)
-    torch.save(stats, stats_pt_path)
+    dataset_path = out_dir / dataset_name
+    torch.save(save_obj, dataset_path)
 
-    stats_csv_path = os.path.join(out_dir, stats_name_csv)
-    with open(stats_csv_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["dr0", "r0", "mean_std_phi_in_pupil", "std_of_std_phi_in_pupil",
-                    "theory_kolmogorov_noll_rms", "theory_vonkarman_psd_rms", "samples_per_dr0"])
-        samples_per = (batches_per_dr0 * min_batch).detach().cpu()
-        for j in range(n_dr0):
-            w.writerow([
-                float(stats["dr0"][j]),
-                float(stats["r0"][j]),
-                float(stats["mean_std_phi_in_pupil"][j]),
-                float(stats["std_of_std_phi_in_pupil"][j]),
-                float(stats["theory_kolmogorov_noll_rms"][j]),
-                float(stats["theory_vonkarman_psd_rms"][j]),
-                int(samples_per[j]),
-            ])
+    # -------- 7) Plot distribución r0 --------
+    plot_path = out_dir / plot_name
+    r0_np = r0_cpu.numpy()
 
-    def _plot(x, y, yerr, yk, yvk, xlabel, outname):
-        x = x.detach().cpu().numpy()
-        y = y.detach().cpu().numpy()
-        yerr = yerr.detach().cpu().numpy()
-        yk = yk.detach().cpu().numpy()
-        yvk = yvk.detach().cpu().numpy()
+    plt.figure()
+    bins = min(60, max(10, int(math.sqrt(n_samples))))
+    plt.hist(r0_np, bins=bins, density=True)
 
-        plt.figure(figsize=(7, 4), dpi=140)
-        plt.errorbar(x, y, yerr=yerr, fmt="o", ms=3, capsize=2, label="dataset: mean±std (std(phi) en pupila)")
-        plt.plot(x, yk, "-", label="ideal Kolmogorov (Noll)")
-        plt.plot(x, yvk, "-", label="ideal von Kármán (PSD integral)")
-        plt.xlabel(xlabel)
-        plt.ylabel("RMS fase (std dentro de pupila) [rad]")
-        plt.grid(True, alpha=0.3)
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(os.path.join(out_dir, outname), bbox_inches="tight")
-        plt.close()
+    span = r0_max - r0_min
+    if span > 0:
+        plt.axhline(y=1.0 / span, linewidth=1.0)
 
-    _plot(dr0_vec, mean_std, std_of_std, theo_kolm, theo_vk, "dr0 = D/r0", plot_vs_dr0)
-    _plot(r0_vec,  mean_std, std_of_std, theo_kolm, theo_vk, "r0 [m]",     plot_vs_r0)
+    plt.xlabel("r0")
+    plt.ylabel("density")
+    plt.title(f"r0 distribution (uniform) (n={n_samples})")
+    plt.tight_layout()
+    plt.savefig(plot_path, dpi=200)
+    plt.close()
 
-    with open(meta_path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(meta, indent=2, ensure_ascii=False))
+    # -------- 8) Plot varianza vs r0 --------
+    variance_plot_path = out_dir / variance_plot_name
 
-    return meta
+    r0_var_np = r0_cpu.numpy()
+    phase_var_np = phase_var_cpu.numpy()
+    ideal_var_np = ideal_var_cpu.numpy()
+
+    order = r0_var_np.argsort()
+
+    plt.figure()
+    plt.scatter(r0_var_np, phase_var_np, s=12, alpha=0.7, label="dataset variance")
+    plt.plot(r0_var_np[order], ideal_var_np[order], linewidth=2.0, label="ideal ~ r0^(-5/3)",color = "red")
+    plt.xlabel("r0")
+    plt.ylabel("phase variance")
+    plt.title(f"Phase variance vs r0 (n={n_samples})")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(variance_plot_path, dpi=200)
+    plt.close()
+
+    # -------- 9) Guardar meta.json --------
+    meta_json_path = out_dir / "meta.json"
+    try:
+        meta_json_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    if return_tensor:
+        return save_obj
+    return None
