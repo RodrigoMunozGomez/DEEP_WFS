@@ -12,8 +12,8 @@ TELESCOPE_RESOLUTION = 128  # px
 SAMP = 2
 
 # PYRAMID PARAMETERS
-WFS_HEADS = 5
-WFS_ALPHA = 2.2
+WFS_HEADS = 4
+WFS_ALPHA = 2.4
 WFS_RETURN_TYPE = "pupils" # or "full_frame"                                             # 13
 WFS_FILTER_RATIO = 1.0
 WFS_CROP_POS_NOISE = 2
@@ -26,8 +26,8 @@ WTS = None  # path o None
 NN_RESOLUTION = 128
 
 # ATMOSPHERE PARAMETERS (per-stage -> lists)
-ATMOSPHERE_DR0_RANGE = [[5, 75]]  # list of [min,max] per stage
-ATMOSPHERE_SAMPLES = [100000]        # list per stage
+ATMOSPHERE_DR0_RANGE = [[10, 70]]  # list of [min,max] per stage
+ATMOSPHERE_SAMPLES = [50000]        # list per stage
 ATMOSPHERE_l0 = [0.001]             # list per stage
 ATMOSPHERE_MODES = 209               # fixed (make it a list if you want per-stage)
 ATMOSPHERE_L0 = [25]                # list per stage

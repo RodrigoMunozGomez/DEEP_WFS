@@ -663,7 +663,7 @@ class Pyramid:
         if phase_in is not None:
             self.src.phase = phase_in
         # mask amplitude for the light propagation
-        self.maskAmplitude = self.convert_for_gpu(np.sqrt(self.src.fluxMap/self.nTheta)*self.telescope.pupilReflectivity)
+        self.maskAmplitude = self.convert_for_gpu(np.sqrt(self.src.fluxMap/self.nTheta))
 
         if self.spatialFilter is not None:
             if np.ndim(phase_in) == 2:
@@ -976,6 +976,15 @@ class Pyramid:
     def signal(self, val):
         self._signal = val
         self.pyramidSignal = val
+
+    @property
+    def validSignal(self):
+        return self._validSignal
+
+    @validSignal.setter
+    def validSignal(self, val):
+        self._validSignal = val
+        self.valid_signal_2D = val
 
     @property
     def resolution(self):

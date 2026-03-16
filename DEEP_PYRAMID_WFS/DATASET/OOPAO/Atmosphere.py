@@ -728,7 +728,7 @@ class Atmosphere:
     def r0(self, val):
         self._r0 = val
         if self.hasNotBeenInitialized is False:
-            #print('Updating the Atmosphere covariance matrices...')
+            print('Updating the Atmosphere covariance matrices...')
             self.seeingArcsec = self.rad2arcsec*(self.wavelength/val)
             self.cn2 = (self.r0**(-5. / 3) / (0.423 * (2*np.pi/self.wavelength)**2))/np.max([1, np.max(self.altitude)])  # Cn2 m^(-2/3)
             if self.compute_covariance:
@@ -749,7 +749,7 @@ class Atmosphere:
     def L0(self, val):
         self._L0 = val
         if self.hasNotBeenInitialized is False:
-            #print('Updating the Atmosphere covariance matrices...')
+            print('Updating the Atmosphere covariance matrices...')
             self.hasNotBeenInitialized = True
             del self.ZZt
             del self.XXt
