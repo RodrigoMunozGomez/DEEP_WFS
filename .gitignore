@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.mat
+*.npy
+*.npz
+output/
+outputs/
+runs/
