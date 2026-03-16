@@ -14,3 +14,7 @@ env/
 output/
 outputs/
 runs/
+
+**/DATASET/
+**/TRAIN/
+**/TEST/
