@@ -29,7 +29,7 @@ WTS = None  # path o None
 NN_RESOLUTION = 128
 
 # ATMOSPHERE PARAMETERS (per-stage -> lists)
-ATMOSPHERE_DR0_RANGE = [[5, 75]]  # list of [min,max] per stage
+ATMOSPHERE_DR0_RANGE = [[10, 70]]  # list of [min,max] per stage
 ATMOSPHERE_SAMPLES = [50000]        # list per stage
 ATMOSPHERE_l0 = [0.001]             # list per stage
 ATMOSPHERE_MODES = 69               # fixed (make it a list if you want per-stage)
@@ -43,7 +43,7 @@ NORM_TYPE = ["zscore"]              # list per stage: "zscore", "minmax", "none"
 
 # ---- COEF LOSS PARAMETERS (per-stage -> lists) ----
 # LOSS_TYPE = métrica base sobre coef (coef loss)
-LOSS_TYPE = ["mse"]                # list per stage: "rmse", "mse", "mae", "huber"
+LOSS_TYPE = ["std"]                # list per stage: "rmse", "mse", "mae", "huber"
 
 # Whitening/normalización por modo (para atmósfera: modos altos tienen menor potencia)
 LOSS_MODE_NORM = ["none"]           # list per stage: "none" o "whiten"
@@ -61,7 +61,7 @@ OVERWRITE_MODE_STD = False          # recalcula aunque exista
 TRAIN_FRAC = [0.8]                  # list per stage
 BATCH_SIZE = [10]                   # list per stage
 EPOCHS = [100]                      # IMPORTANT: list if you want multiple stages
-LR = [2.5e-4]                         # optional per stage (e.g. [1e-3, 3e-4, 1e-4])
+LR = [1e-4]                         # optional per stage (e.g. [1e-3, 3e-4, 1e-4])
 CL_ITER = [2]
 NOISE = True
 

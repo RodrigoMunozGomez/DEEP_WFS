@@ -11,6 +11,8 @@ env/
 *.mat
 *.npy
 *.npz
+*.log
+
 output/
 outputs/
 runs/

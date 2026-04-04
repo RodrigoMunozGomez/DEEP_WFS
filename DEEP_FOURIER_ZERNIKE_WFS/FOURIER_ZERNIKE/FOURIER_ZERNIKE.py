@@ -272,7 +272,7 @@ class zernike_fourier_filter(nn.Module):
         ).to(device=self.device)
         self.mask_phasor = pad2size(self.mask_phasor, out_hw=(self.filter_resolution_total,self.filter_resolution_total))
 
-    def propagate(self, phi, pupil,return_both = False):
+    def propagate(self, phi, pupil,return_both = False,no_crop = False):
         """
         phi:   [B, 1, N, N]
         pupil: [1, 1, N, N] o [B, 1, N, N]
@@ -298,6 +298,8 @@ class zernike_fourier_filter(nn.Module):
         I = torch.abs(prop) ** 2
         I_crop = self.crop_pupil(I)
         I_resized = self.resize_tensor(I_crop, M = self.output_resolution)
+        if no_crop is True:
+            return I
         if return_both is True:
             return I,I_resized
 

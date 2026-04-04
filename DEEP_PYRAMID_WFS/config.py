@@ -12,8 +12,8 @@ TELESCOPE_RESOLUTION = 128  # px
 SAMP = 2
 
 # PYRAMID PARAMETERS
-WFS_HEADS = 4
-WFS_ALPHA = 2.4
+WFS_HEADS = 5
+WFS_ALPHA = 2.6
 WFS_RETURN_TYPE = "pupils" # or "full_frame"                                             # 13
 WFS_FILTER_RATIO = 1.0
 WFS_CROP_POS_NOISE = 2
@@ -31,6 +31,7 @@ ATMOSPHERE_SAMPLES = [50000]        # list per stage
 ATMOSPHERE_l0 = [0.001]             # list per stage
 ATMOSPHERE_MODES = 209               # fixed (make it a list if you want per-stage)
 ATMOSPHERE_L0 = [25]                # list per stage
+ATMOSPHERE_ZERNIKE_ONLY_PERCENTAJE = 15 # %
 
 # TRAIN PARAMETERS (per-stage -> lists)
 PRECISION = "single"                # can be a string or a list
@@ -57,7 +58,7 @@ OVERWRITE_MODE_STD = False          # recalcula aunque exista
 # ---- Training loop ----
 TRAIN_FRAC = [0.8]                  # list per stage
 BATCH_SIZE = [20]                   # list per stage
-EPOCHS = [100]                      # IMPORTANT: list if you want multiple stages
+EPOCHS = [200]                      # IMPORTANT: list if you want multiple stages
 LR = [2.5e-4]                         # optional per stage (e.g. [1e-3, 3e-4, 1e-4])
 CL_ITER = [2]
 NOISE = True
@@ -117,7 +118,8 @@ class AtmosphereStageCfg:
     n_samples: int = 10000
     l0: float = 0.001
     n_modes: int = 68
-    L0: float = 25.0
+    L0: float = 25.0 
+    zernike_only_percentage: float = 10
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,7 @@ def _build_stages() -> List[StageCfg]:
     ns   = _broadcast(ATMOSPHERE_SAMPLES,   n, "ATMOSPHERE_SAMPLES")
     l0s  = _broadcast(ATMOSPHERE_l0,        n, "ATMOSPHERE_l0")
     L0s  = _broadcast(ATMOSPHERE_L0,        n, "ATMOSPHERE_L0")
+    
 
     # Train per-stage
     prec  = _broadcast(PRECISION,      n, "PRECISION")
@@ -229,6 +232,7 @@ def _build_stages() -> List[StageCfg]:
             l0=float(l0s[i]),
             n_modes=int(ATMOSPHERE_MODES),
             L0=float(L0s[i]),
+            zernike_only_percentage = float(ATMOSPHERE_ZERNIKE_ONLY_PERCENTAJE)
         )
 
         coef_loss = CoefLossCfg(

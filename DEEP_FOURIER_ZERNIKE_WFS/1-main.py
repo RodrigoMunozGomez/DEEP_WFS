@@ -218,11 +218,14 @@ def main():
 
     wfs_path = experiment_path + "WFS/"
     wfs_figures_path = wfs_path + "figures/"
-
+    wfs_zernike_figures_path = wfs_path + "figures_zernike/"
+    
     wfs_path = Path(wfs_path)
     wfs_figures_path = Path(wfs_figures_path)
+    wfs_zernike_figures_path = Path(wfs_zernike_figures_path)
     wfs_path.mkdir(parents=True,exist_ok=True)
     wfs_figures_path.mkdir(parents=True, exist_ok= True)
+    wfs_zernike_figures_path.mkdir(parents=True, exist_ok=True)
 
     save_run_info(cfg=cfg, out_dir=experiment_path, run_name="config")
     _save_text(Path(experiment_path+"config/") / "pid.txt", str(pid))
@@ -237,6 +240,33 @@ def main():
     }
     torch.save(save_dict, Path(experiment_path+"config/") / "all_cfg.pt")
     torch.save(WFS, wfs_path / "WFS.pt")
+
+    a = 5
+    for n in range(12):
+        z_vector = torch.zeros((1,1,stages_cfg[0].atmosphere.n_modes)).to(dtype=precision.real).to(device=device)
+        z_vector[0,0,n] = a
+        z_phi_p = zernike_compose_torch(z_vector,zComposeMat)
+        z_phi_n = zernike_compose_torch(z_vector*-1,zComposeMat)
+        Ip = WFS.propagate(pupil=telescope_pupil, phi=z_phi_p,no_crop=True)
+        In = WFS.propagate(pupil=telescope_pupil, phi=z_phi_n,no_crop=True)
+        plt.subplot(2,2,1)
+        plt.imshow(z_phi_p.squeeze().cpu())
+        plt.title(f"Z {n} | AMP {a}")
+        plt.axis("off")
+        plt.subplot(2,2,2)
+        plt.imshow(Ip.squeeze().cpu())
+        plt.title("Pyramid Prop")
+        plt.axis("off")
+        plt.subplot(2,2,3)
+        plt.imshow(z_phi_n.squeeze().cpu())
+        plt.title(f"Z {n} | AMP {a*-1}")
+        plt.axis("off")
+        plt.subplot(2,2,4)
+        plt.imshow(In.squeeze().cpu())
+        plt.title("Pyramid Prop")
+        plt.axis("off")
+        plt.savefig(wfs_zernike_figures_path / f"Z{int(n)}", dpi = 200, bbox_inches="tight")
+
 
     # mode_std global (stage 0) para whitening en todos los stages
     global_mode_std = None
@@ -338,7 +368,7 @@ def main():
                 "Asegúrate de generar/cargar mode_std en el stage 0."
             )
 
-        coef_loss = CoefLoss(cfg=loss_cfg, mode_std=(global_mode_std if need_whiten else None),
+        coef_loss = CoefLoss(cfg=loss_cfg, n_modes = atmosphere_cfg.n_modes,tel_diameter=telescope_cfg.diameter,tel_resolution=telescope_cfg.resolution,tel_pupil=telescope_pupil, mode_std=(global_mode_std if need_whiten else None),
                              device=device, dtype=precision.real)
 
         # -----------------------------
@@ -348,7 +378,7 @@ def main():
             with torch.no_grad():
                 phi_test, zcoef_test = next(iter(val_loader))
                 phi_test = phi_test.to(device=device, dtype=precision.real)
-                I = WFS.propagate(phi=phi_test, pupil=telescope_pupil)
+                I = WFS.propagate(phi=phi_test, pupil=telescope_pupil,no_crop=True)
                 if train_cfg.noise:
                     I = noise_pipe(I).detach().cpu().numpy()
                 fig_path = wfs_figures_path / "wfs_atmosphere.jpeg"
@@ -367,7 +397,7 @@ def main():
                 plt.close()
 
                 piston = telescope_pupil
-                Ip = WFS.propagate(phi=piston, pupil=telescope_pupil)
+                Ip = WFS.propagate(phi=piston, pupil=telescope_pupil,no_crop=True)
                 if train_cfg.noise:
                     Ip = noise_pipe(Ip).detach().cpu().numpy()
                 fig_path = wfs_figures_path / "wfs_piston.jpeg"
@@ -443,10 +473,18 @@ def main():
         # -----------------------------
         train_loss_hist = []
         val_loss_hist = []
+
         train_rmse_raw_hist = []
         val_rmse_raw_hist = []
+
         train_rmse_white_hist = []
         val_rmse_white_hist = []
+
+        train_rmse_raw_last_hist = []
+        val_rmse_raw_last_hist = []
+
+        train_rmse_white_last_hist = []
+        val_rmse_white_last_hist = []
 
         last_val_pack = None
         best_val_loss = 1e12
@@ -459,8 +497,16 @@ def main():
             # ---- Train ----
             NN.train()
             running_loss = 0.0
+
             running_rmse_raw = 0.0
             running_rmse_white = 0.0
+            
+            running_rmse_raw_first = 0.0
+            running_rmse_white_first = 0.0
+            
+            running_rmse_raw_last = 0.0
+            running_rmse_white_last = 0.0
+
             n_batches = 0
 
             pbar = tqdm(train_loader, desc=f"[stage {stage_idx}] train epoch {epoch+1}/{epochs}", leave=False)
@@ -473,64 +519,112 @@ def main():
                     optimizer_wfs.zero_grad(set_to_none=True)
 
                 total_loss = 0.0
-
-                # Paso inicial
+                step_logs = []
+                
+                                # -------------------------------------------------
+                # STEP 0: OPEN LOOP
+                # -------------------------------------------------
                 I = WFS.propagate(phi=phi, pupil=telescope_pupil)
+
                 if train_cfg.noise:
                     I = noise_pipe(I)
                 I = norm_I(I, stage_cfg.train.norm_type)
 
                 zPred = NN(I)
-                loss0, logs = coef_loss(zPred, zCoef)
+                loss0, logs0 = coef_loss(zPred, zCoef, phi)
                 total_loss = total_loss + loss0
-
-                # Closed-loop / residual training
-                phi_cl = phi
-                zCoef_res = zCoef
-                zPred_cl = zPred
+                step_logs.append({
+                    **logs0
+                })
+                # -------------------------------------------------
+                # CLOSED-LOOP RESIDUAL STATES
+                # Each new state is frozen before next step
+                # -------------------------------------------------
+                phi_state = phi
+                z_state = zCoef
+                z_apply = zPred
 
                 for iter_cl in range(stage_cfg.train.cl_iter):
-                    phi_cl = phi_cl - zernike_compose_torch(
-                        zernike_phi_vector=zPred_cl,
-                        zComposeMat=zComposeMat
-                    )
+                    with torch.no_grad():
+                        phi_state = phi_state - zernike_compose_torch(
+                            zernike_phi_vector=z_apply,
+                            zComposeMat=zComposeMat
+                        )
+                        phi_state = phi_state * telescope_pupil
 
-                    zCoef_res = zCoef_res - zPred_cl
+                        z_state = z_state - z_apply
 
-                    I_cl = WFS.propagate(phi=phi_cl, pupil=telescope_pupil)
+                    I_cl = WFS.propagate(phi=phi_state, pupil=telescope_pupil)
+
                     if train_cfg.noise:
-                        I = noise_pipe(I)
+                        I_cl = noise_pipe(I_cl)
                     I_cl = norm_I(I_cl, stage_cfg.train.norm_type)
 
-                    zPred_cl = NN(I_cl)
+                    z_apply = NN(I_cl)
 
-                    loss_cl, logs_cl = coef_loss(zPred_cl, zCoef_res)
+                    loss_cl, logs_cl = coef_loss(z_apply, z_state, phi_state)
+                
                     total_loss = total_loss + loss_cl
-
+                    step_logs.append({
+                        **logs_cl
+                    })
+                # promedio para mantener estable la escala del gradiente
+                total_loss = total_loss / (stage_cfg.train.cl_iter + 1)
+                
                 total_loss.backward()
 
                 optimizer.step()
+
                 if optimizer_wfs is not None and train_wfs_this_epoch:
                     optimizer_wfs.step()
 
                 running_loss += float(total_loss.detach().cpu())
-                running_rmse_raw += logs["rmse_raw"]
+                running_rmse_raw_first += step_logs[0]["rmse_raw"]
+                running_rmse_raw_last += step_logs[-1]["rmse_raw"]
+
                 if need_whiten:
-                    running_rmse_white += logs["rmse_white"]
+                    running_rmse_white_first += step_logs[0]["rmse_white"]
+                    running_rmse_white_last += step_logs[-1]["rmse_white"]
+                
                 n_batches += 1
 
-                pbar.set_postfix(loss=running_loss / max(n_batches, 1),
-                                 rmse_raw=running_rmse_raw / max(n_batches, 1))
+                pbar.set_postfix(
+                    loss=running_loss / max(n_batches, 1),
+                    rmse0=running_rmse_raw_first / max(n_batches, 1),
+                    rmse_last=running_rmse_raw_last / max(n_batches, 1),
+                    )
+                
+            train_loss_epoch = running_loss / max(n_batches, 1)
+            train_rmse_raw_epoch = running_rmse_raw_first / max(n_batches, 1)
+            train_rmse_raw_last_epoch = running_rmse_raw_last / max(n_batches, 1)
 
-            train_loss_hist.append(running_loss / max(n_batches, 1))
-            train_rmse_raw_hist.append(running_rmse_raw / max(n_batches, 1))
-            train_rmse_white_hist.append(running_rmse_white / max(n_batches, 1) if need_whiten else float("nan"))
+            if need_whiten:
+                train_rmse_white_epoch = running_rmse_white_first / max(n_batches, 1)
+                train_rmse_white_last_epoch = running_rmse_white_last / max(n_batches, 1)
+            else:
+                train_rmse_white_epoch = float("nan")
+                train_rmse_white_last_epoch = float("nan")
 
-            # ---- Val ----
+            train_loss_hist.append(train_loss_epoch)
+            train_rmse_raw_hist.append(train_rmse_raw_epoch)
+            train_rmse_white_hist.append(train_rmse_white_epoch)
+            train_rmse_raw_last_hist.append(train_rmse_raw_last_epoch)
+            train_rmse_white_last_hist.append(train_rmse_white_last_epoch)
+
+            # =====================================================
+            # VAL
+            # =====================================================
             NN.eval()
             running_loss = 0.0
-            running_rmse_raw = 0.0
-            running_rmse_white = 0.0
+
+            running_rmse_raw_first = 0.0
+            running_rmse_white_first = 0.0
+
+
+            running_rmse_raw_last = 0.0
+            running_rmse_white_last = 0.0
+
+
             n_batches = 0
 
             pbar = tqdm(val_loader, desc=f"[stage {stage_idx}] val   epoch {epoch+1}/{epochs}", leave=False)
@@ -539,48 +633,125 @@ def main():
                     phi = phi.to(device=device, dtype=precision.real, non_blocking=True)
                     zCoef = zCoef.to(device=device, dtype=precision.real, non_blocking=True)
 
+                    total_loss = 0.0
+                    step_logs = []
+
+                    # ---------------------------------------------
+                    # STEP 0: OPEN LOOP
+                    # ---------------------------------------------
                     I = WFS.propagate(phi=phi, pupil=telescope_pupil)
                     if train_cfg.noise:
                         I = noise_pipe(I)
                     I = norm_I(I,stage_cfg.train.norm_type)
 
                     zPred = NN(I)
-                    loss, logs = coef_loss(zPred, zCoef)
+                    loss0, logs0 = coef_loss(zPred, zCoef,phi)
+                    total_loss = total_loss + loss0
+                    step_logs.append({
+                        **logs0,
+                    })
 
-                    running_loss += float(loss.detach().cpu())
-                    running_rmse_raw += logs["rmse_raw"]
+                    # ---------------------------------------------
+                    # CLOSED-LOOP RESIDUAL STATES
+                    # ---------------------------------------------
+                    phi_state = phi
+                    z_state = zCoef
+                    z_apply = zPred
+
+                    I_last_for_debug = I
+                    zPred_last_for_debug = zPred
+                    zTrue_last_for_debug = zCoef
+                    phi_last_for_debug = phi_state
+
+                    for iter_cl in range(stage_cfg.train.cl_iter):
+                        phi_state = phi_state - zernike_compose_torch(
+                            zernike_phi_vector=z_apply,
+                            zComposeMat=zComposeMat
+                        )
+                        phi_state = phi_state * telescope_pupil
+
+                        z_state = z_state - z_apply
+
+                        I_cl = WFS.propagate(phi=phi_state, pupil=telescope_pupil)
+
+                        if train_cfg.noise:
+                            I_cl = noise_pipe(I_cl)
+                        I_cl = norm_I(I_cl, stage_cfg.train.norm_type)
+
+                        z_apply = NN(I_cl)
+
+                        loss_cl, logs_cl = coef_loss(z_apply, z_state, phi_state)
+
+                        total_loss = total_loss + loss_cl
+
+                        step_logs.append({
+                            **logs_cl,
+                        })
+
+                        #I_last_for_debug = I_cl
+                        #zPred_last_for_debug = z_apply
+                        #zTrue_last_for_debug = z_state
+                        #phi_last_for_debug = phi_state
+                    
+                    total_loss = total_loss / (stage_cfg.train.cl_iter + 1)
+                    running_loss += float(total_loss.detach().cpu())
+
+                    running_rmse_raw_first += step_logs[0]["rmse_raw"]
+                    running_rmse_raw_last += step_logs[-1]["rmse_raw"]
+
                     if need_whiten:
-                        running_rmse_white += logs["rmse_white"]
+                        running_rmse_white_first += step_logs[0]["rmse_white"]
+                        running_rmse_white_last += step_logs[-1]["rmse_white"]
+
                     n_batches += 1
 
-                    pbar.set_postfix(loss=running_loss / max(n_batches, 1),
-                                     rmse_raw=running_rmse_raw / max(n_batches, 1))
+                    pbar.set_postfix(
+                        loss=running_loss / max(n_batches, 1),
+                        rmse0=running_rmse_raw_first / max(n_batches, 1),
+                        rmse_last=running_rmse_raw_last / max(n_batches, 1),
+                    )                    
 
-                    # guardar el último batch de la última epoch para debug plot
+
+                    # guardar último batch para debug plot
                     last_val_pack = (
-                        phi[-1:].detach(),   # (1,1,N,N)
-                        I[-1:].detach().cpu(),     # (1,1,?,?)
-                        zPred[-1:].detach().cpu(), # (1,M)
-                        zCoef[-1:].detach().cpu(), # (1,M)
+                        phi_last_for_debug[-1:].detach().cpu(),      # (1,1,N,N)
+                        I_last_for_debug[-1:].detach().cpu(),        # (1,1,?,?)
+                        zPred_last_for_debug[-1:].detach().cpu(),    # (1,M)
+                        zTrue_last_for_debug[-1:].detach().cpu(),    # (1,M)
                     )
-                    # --- snapshot: último sample del último batch ---
-                last_z_true = zCoef[-1].detach()
-                last_z_est  = zPred[-1].detach()
+
+                # snapshot último sample del último batch
+                last_z_true = zTrue_last_for_debug[-1].detach()
+                last_z_est  = zPred_last_for_debug[-1].detach()
 
                 save_val_last_zcoef_plot(
                     stage_path=stage_figures_path,
-                    epoch=epoch,                 # o epoch_idx, como lo llames tú
+                    epoch=epoch,
                     z_true_1d=last_z_true,
                     z_est_1d=last_z_est,
                     filename="val_last_zcoef.png",
                 )
 
+            val_loss_epoch = running_loss / max(n_batches, 1)
+            val_rmse_raw_epoch = running_rmse_raw_first / max(n_batches, 1)
+            val_rmse_raw_last_epoch = running_rmse_raw_last / max(n_batches, 1)
 
-            val_loss_hist.append(running_loss / max(n_batches, 1))
-            val_rmse_raw_hist.append(running_rmse_raw / max(n_batches, 1))
-            val_rmse_white_hist.append(running_rmse_white / max(n_batches, 1) if need_whiten else float("nan"))
+            if need_whiten:
+                val_rmse_white_epoch = running_rmse_white_first / max(n_batches, 1)
+                val_rmse_white_last_epoch = running_rmse_white_last / max(n_batches, 1)
+            else:
+                val_rmse_white_epoch = float("nan")
+                val_rmse_white_last_epoch = float("nan")
 
-            # scheduler step por epoch
+            val_loss_hist.append(val_loss_epoch)
+            val_rmse_raw_hist.append(val_rmse_raw_epoch)
+            val_rmse_white_hist.append(val_rmse_white_epoch)
+            val_rmse_raw_last_hist.append(val_rmse_raw_last_epoch)
+            val_rmse_white_last_hist.append(val_rmse_white_last_epoch)
+
+            # =====================================================
+            # SCHEDULERS
+            # =====================================================
             if scheduler is not None:
                 scheduler.step()
 
@@ -606,7 +777,7 @@ def main():
                     plt.close()
 
                     piston = telescope_pupil
-                    Ip = WFS.propagate(phi=piston, pupil=telescope_pupil)
+                    Ip = WFS.propagate(phi=piston, pupil=telescope_pupil, no_crop=True)
                     
                     if train_cfg.noise:
                         Ip = noise_pipe(Ip).detach().cpu().numpy()
@@ -625,8 +796,6 @@ def main():
                     plt.savefig(fig_path, dpi=200, bbox_inches="tight")
                     plt.close()
 
-
-
             # guardar curva + history (cada epoch)
             _save_curve(
                 stage_path=stage_figures_path,
@@ -642,40 +811,55 @@ def main():
                     "train_loss": train_loss_hist,
                     "train_rmse_raw": train_rmse_raw_hist,
                     "train_rmse_white": train_rmse_white_hist,
+                    "train_rmse_raw_last": train_rmse_raw_last_hist,
+                    "train_rmse_white_last": train_rmse_white_last_hist,
                     "val_loss": val_loss_hist,
                     "val_rmse_raw": val_rmse_raw_hist,
                     "val_rmse_white": val_rmse_white_hist,
+                    "val_rmse_raw_last": val_rmse_raw_last_hist,
+                    "val_rmse_white_last": val_rmse_white_last_hist,
                     "need_whiten": need_whiten,
                     "global_mode_std_path": str(global_mode_std_path) if global_mode_std_path is not None else None,
                     "lr": lr,
                     "weight_decay": wd,
                     "epochs": epochs,
+                    "cl_iter": stage_cfg.train.cl_iter,
                 },
                 str(stage_figures_path / "history.pt"),
             )
 
-            if (running_loss / max(n_batches, 1)) < best_val_loss:
-                best_val_loss = (running_loss / max(n_batches, 1))
-                NN.save_full(str(stage_model_path / "model_full.pt"))  # guarda el objeto completo :contentReference[oaicite:6]{index=6}
-            # -----------------------------
-            # Guardar debug plot final (última val)
-            # -----------------------------
+            # =====================================================
+            # SAVE BEST MODEL
+            # =====================================================
+            if val_loss_epoch < best_val_loss:
+                best_val_loss = val_loss_epoch
+                NN.save_full(str(stage_model_path / "model_full.pt"))
+                torch.save(WFS, wfs_path / "WFS.pt")
+            # =====================================================
+            # DEBUG PLOT FINAL
+            # =====================================================
             if last_val_pack is not None:
-                
                 phi_last, I_last, zpred_last, ztrue_last = last_val_pack
-                
-                I_last = WFS.propagate(pupil=telescope_pupil,
-                                    phi=phi_last)
+
+                I_last_full = WFS.propagate(
+                    pupil=telescope_pupil,
+                    phi=phi_last.to(device=device, dtype=precision.real),
+                    no_crop=True
+                )
+
                 if train_cfg.noise:
-                    I_last = noise_pipe(I_last).detach().cpu()
+                    I_last_full = noise_pipe(I_last_full).detach().cpu()
+                else:
+                    I_last_full = I_last_full.detach().cpu()
 
-                _save_debug_val_plot(stage_figures_path, phi_last.cpu().detach(), I_last, zpred_last, ztrue_last, stage_idx)
-
-            # -----------------------------
-            # Guardar modelo (full + state_dict)
-            # -----------------------------
-
-
+                _save_debug_val_plot(
+                    stage_figures_path,
+                    phi_last.detach().cpu(),
+                    I_last_full,
+                    zpred_last,
+                    ztrue_last,
+                    stage_idx
+                )
         # log stage
         _save_text(
             stage_path / "stage_info.txt",
@@ -690,6 +874,7 @@ def main():
                     f"lr: {lr}",
                     f"weight_decay: {wd}",
                     f"epochs: {epochs}",
+                    f"cl_iter: {stage_cfg.train.cl_iter}",
                     f"metric: {getattr(loss_cfg,'metric','rmse')}",
                     f"mode_norm: {getattr(loss_cfg,'mode_norm','raw')}",
                     f"mode_power: {getattr(loss_cfg,'mode_power',1)}",

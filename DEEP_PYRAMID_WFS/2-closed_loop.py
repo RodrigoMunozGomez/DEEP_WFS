@@ -60,16 +60,15 @@ integrator_limit = 5.0
 # -------------------------
 MODELS_TO_TEST = [
     {
-        "train_path": "./TRAIN/single/nRes_128/nModes_209/PYR3",
+        "train_path": "./TRAIN/single/nRes_128/nModes_209/PYR4_ZERN15",
         "stage": 0,
-        "Name": "PYR3",
+        "Name": "PYR4_Z",
     },
     {
         "train_path": "./TRAIN/single/nRes_128/nModes_209/PYR4",
         "stage": 0,
         "Name": "PYR4",
     },
-
 
 ]
 
